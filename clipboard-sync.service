@@ -1,6 +1,6 @@
 [Unit]
 Description=Secure Clipboard Sync Daemon (Rust version)
-After=network-online.target
+After=graphical-session.target network-online.target
 Wants=network-online.target
 
 [Service]
@@ -9,8 +9,10 @@ ExecStart=%h/repos/clipboard-sync-rust/target/release/clipboard-sync
 WorkingDirectory=%h/repos/clipboard-sync-rust
 Restart=on-failure
 RestartSec=5
-Environment=DISPLAY=:0
-Environment=WAYLAND_DISPLAY=wayland-0
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_RUNTIME_DIR
 
 [Install]
 WantedBy=default.target
