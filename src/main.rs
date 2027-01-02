@@ -1486,12 +1486,13 @@ fn handle_tcp_client(
         }
     };
 
-    if parsed_hdr.pkt_type != PKT_TEXT && parsed_hdr.pkt_type != PKT_IMAGE {
+    if (parsed_hdr.pkt_type != PKT_TEXT && parsed_hdr.pkt_type != PKT_IMAGE) || parsed_hdr.length == 0 {
         zeroize_bytes(&mut header_bytes);
-        let _ = item_fsm.transition_to(ClipboardItemState::Rejected, "Non-clipboard TCP packet type");
+        let _ = item_fsm.transition_to(ClipboardItemState::Rejected, "Empty or non-clipboard TCP packet");
         eprintln!(
-            "[-] Rejected unexpected TCP packet type {} from {}",
+            "[-] Rejected unexpected or empty TCP packet (type={}, len={}) from {}",
             parsed_hdr.pkt_type,
+            parsed_hdr.length,
             peer_addr.ip()
         );
         return;
@@ -1990,17 +1991,21 @@ fn main() {
                         }
                     }
                 } else {
-                    {
+                    let newly_queued = {
                         let mut guard = ctx
                             .clipboard_state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        let is_new = guard.failed_hash.as_deref() != Some(full_hash.as_str());
                         guard.mark_send_failed(full_hash);
+                        is_new
+                    };
+                    if newly_queued {
+                        eprintln!(
+                            "[-] Local change detected (hash: {}), waiting for peer discovery.",
+                            short_hash
+                        );
                     }
-                    eprintln!(
-                        "[-] Local change detected (hash: {}), waiting for peer discovery.",
-                        short_hash
-                    );
                 }
             }
         }

@@ -600,8 +600,8 @@ class AndroidClipboardDaemon:
                 print(f"[-] Rejected invalid header from {addr[0]}: {hdr_err}")
                 return
 
-            if pkt_type not in (PKT_TEXT, PKT_IMAGE):
-                item_fsm.transition_to(ClipboardItemState.REJECTED, f"Unexpected TCP packet type {pkt_type}")
+            if pkt_type not in (PKT_TEXT, PKT_IMAGE) or length == 0:
+                item_fsm.transition_to(ClipboardItemState.REJECTED, f"Unexpected or empty TCP packet type={pkt_type} len={length}")
                 return
 
             payload_raw = self._recv_all(conn, length, deadline)
