@@ -1,6 +1,7 @@
 """
-Secure Clipboard Sync Protocol & State Machine Engine
+Secure Clipboard Sync Protocol & State Machine Engine (CS02)
 Enforces explicit typed FSMs, authenticated encryption, replay protection, and privacy.
+Wire-compatible with both the Python and Rust clipboard-sync implementations.
 """
 
 from collections import OrderedDict

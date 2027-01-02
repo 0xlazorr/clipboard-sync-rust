@@ -5,8 +5,9 @@ Features:
 - Explicit Finite State Machines (SyncEngineFSM, ClipboardItemFSM)
 - Authenticated symmetric payload encryption (HMAC-SHA256 + CTR keystream with subkeys)
 - Bounded replay protection cache and DoS-resistant framed TCP server
-- UDP LAN auto-discovery with fresh authenticated beacons & self-echo prevention
-- Defensive Termux API integration (graceful handling of background clipboard limitations)
+- UDP LAN auto-discovery with fresh authenticated beacons and peer-port propagation
+- Pending-retry backoff so clipboard copies made while offline sync automatically on reconnect
+- Exact whitespace preservation to prevent echo loops with Linux peers
 - Privacy-first sanitized logging and memory zeroization
 """
 
@@ -23,31 +24,32 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import List, Optional, Tuple
 
 try:
     from protocol import (
-        SyncEngineState,
-        SyncEngineFSM,
-        ClipboardItemState,
         ClipboardItemFSM,
-        ReplayCache,
-        StateTransitionError,
-        derive_master_key,
-        pack_packet,
-        unpack_packet,
-        parse_and_validate_header,
-        sanitize_hash,
-        full_hash,
-        zeroize_bytearray,
+        ClipboardItemState,
+        MAX_PAYLOAD_SIZE,
         PACKET_HEADER_SIZE,
-        PKT_TEXT,
-        PKT_IMAGE,
         PKT_DISCOVERY,
         PKT_DISCOVERY_ACK,
-        MAX_PAYLOAD_SIZE,
+        PKT_IMAGE,
+        PKT_TEXT,
+        ReplayCache,
+        StateTransitionError,
+        SyncEngineFSM,
+        SyncEngineState,
+        derive_master_key,
+        full_hash,
+        pack_packet,
+        parse_and_validate_header,
+        sanitize_hash,
+        unpack_packet,
+        zeroize_bytearray,
     )
 except ImportError:
     print("[-] protocol.py not found in the current directory.")
@@ -62,33 +64,35 @@ MAX_TRANSFER_SECONDS = 30.0
 RECV_CHUNK_SIZE = 65536
 MAX_CONSECUTIVE_ACCEPT_ERRORS = 20
 MAX_DISCOVERY_PAYLOAD_BYTES = 2048
+MIN_RETRY_BACKOFF_SECS = 2.0
+MAX_RETRY_BACKOFF_SECS = 30.0
 
 
 def _write_secure_json(path: str, data: dict) -> None:
-    """Write JSON configuration with restrictive 0600 permissions where supported."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
-    fd_owned = True
+    """Atomically write JSON configuration with restrictive 0600 permissions."""
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=parent)
     try:
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
-        f = os.fdopen(fd, "w", encoding="utf-8")
-        fd_owned = False
-        with f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
             f.write("\n")
-    finally:
-        if fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _check_config_permissions(path: str) -> None:
-    """Warn if config.json containing the shared secret is group/world-readable."""
     try:
         st = os.stat(path)
         mode = stat.S_IMODE(st.st_mode)
@@ -102,7 +106,6 @@ def _check_config_permissions(path: str) -> None:
 
 
 def _is_valid_peer_ip(ip_str: str) -> bool:
-    """Validate that an IP address is syntactically valid and usable as a unicast peer."""
     if not ip_str or not isinstance(ip_str, str):
         return False
     try:
@@ -139,7 +142,7 @@ def _validate_poll_interval(value, default: float = 1.5) -> float:
 def load_or_create_config(config_path: str = CONFIG_PATH) -> dict:
     default_config = {
         "secret_key": "",
-        "peer_ip": "192.168.1.50",
+        "peer_ip": "",
         "port": 9999,
         "discovery_port": 9998,
         "enable_discovery": True,
@@ -148,33 +151,30 @@ def load_or_create_config(config_path: str = CONFIG_PATH) -> dict:
 
     if not os.path.exists(config_path):
         _write_secure_json(config_path, default_config)
-        print(f"[!] Created template {config_path} (mode 0600). Please populate 'secret_key' from your Linux host.")
+        print(f"[!] Created template {config_path} (mode 0600). Populate 'secret_key' from your Linux host.")
         return default_config
 
     _check_config_permissions(config_path)
 
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
-        if not isinstance(config, dict):
-            raise ValueError("Configuration root must be a JSON object")
-        changed = False
-        for key, default_val in (
-            ("discovery_port", 9998),
-            ("enable_discovery", True),
-            ("port", 9999),
-            ("poll_interval", 1.5),
-            ("peer_ip", ""),
-        ):
-            if key not in config:
-                config[key] = default_val
-                changed = True
-        if changed:
-            _write_secure_json(config_path, config)
-        return config
-    except Exception as e:
-        print(f"[-] Error reading {config_path}: {e}.")
-        return default_config
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError("Configuration root must be a JSON object")
+
+    changed = False
+    for key, default_val in (
+        ("discovery_port", 9998),
+        ("enable_discovery", True),
+        ("port", 9999),
+        ("poll_interval", 1.5),
+        ("peer_ip", ""),
+    ):
+        if key not in config:
+            config[key] = default_val
+            changed = True
+    if changed:
+        _write_secure_json(config_path, config)
+    return config
 
 
 def check_termux_environment() -> dict:
@@ -187,7 +187,7 @@ def check_termux_environment() -> dict:
 
     if not status["has_clipboard_set"]:
         print("[!] Warning: 'termux-clipboard-set' not detected.")
-        print("[!] Run: 'pkg install termux-api' and verify Termux:API app is installed.")
+        print("[!] Run: 'pkg install termux-api' and verify the Termux:API app is installed.")
 
     return status
 
@@ -224,7 +224,6 @@ def get_android_clipboard() -> Tuple[Optional[str], Optional[bytes]]:
             check=False,
         )
         if res.returncode == 0 and res.stdout:
-            # Preserve exact whitespace to prevent hash-mismatch echo loops with Linux
             if len(res.stdout) > MAX_PAYLOAD_SIZE:
                 print(f"[!] Local Android clipboard exceeds {MAX_PAYLOAD_SIZE} bytes; skipping sync.")
                 return None, None
@@ -300,11 +299,7 @@ def set_android_clipboard(clip_type: str, data: bytes) -> bool:
         try:
             os.makedirs(sync_dir, exist_ok=True)
             _write_image_file(filename, data, restrict_mode=False)
-            action = (
-                f"termux-open {shlex.quote(filename)}"
-                if shutil.which("termux-open")
-                else None
-            )
+            action = f"termux-open {shlex.quote(filename)}" if shutil.which("termux-open") else None
             show_notification(
                 title="Clipboard Synced (Image)",
                 content=f"Saved image to Pictures/Clipboard_Sync/{file_basename}",
@@ -331,16 +326,14 @@ class AndroidClipboardDaemon:
         secret = str(config.get("secret_key", "")).strip()
         if not secret or secret.upper() == PLACEHOLDER_SECRET:
             print("[!] FATAL: 'secret_key' is empty or still set to the placeholder value in config.json!")
-            print("[!] Please set a strong shared secret key matching your Linux host.")
+            print("[!] Copy the shared secret key from your Linux host into config.json on this device.")
             sys.exit(1)
 
         if len(secret) < MIN_RECOMMENDED_SECRET_LEN:
             print(
-                f"[!] Security warning: 'secret_key' is shorter than {MIN_RECOMMENDED_SECRET_LEN} characters. "
-                "Consider using a stronger random secret."
+                f"[!] Security warning: 'secret_key' is shorter than {MIN_RECOMMENDED_SECRET_LEN} characters."
             )
 
-        # Store non-secret config copy without retaining plaintext secret_key in memory
         self.config = {k: v for k, v in config.items() if k != "secret_key"}
         self.key = bytearray(derive_master_key(secret))
         del secret
@@ -351,13 +344,18 @@ class AndroidClipboardDaemon:
         self.instance_id = secrets.token_hex(16)
 
         raw_peer_ip = str(config.get("peer_ip", "")).strip()
-        self.peer_ip = raw_peer_ip if _is_valid_peer_ip(raw_peer_ip) else ""
+        self.peer_ip = str(ipaddress.ip_address(raw_peer_ip)) if _is_valid_peer_ip(raw_peer_ip) else ""
         self.port = _validate_port(config.get("port", 9999), 9999, "port")
+        self.peer_port = _validate_port(config.get("peer_port", self.port), self.port, "peer_port")
         self.discovery_port = _validate_port(config.get("discovery_port", 9998), 9998, "discovery_port")
         self.enable_discovery = bool(config.get("enable_discovery", True))
         self.poll_interval = _validate_poll_interval(config.get("poll_interval", 1.5), 1.5)
 
-        self.last_hash: Optional[str] = None
+        self.last_synced_hash: Optional[str] = None
+        self._failed_hash: Optional[str] = None
+        self._next_retry_at: float = 0.0
+        self._retry_backoff: float = MIN_RETRY_BACKOFF_SECS
+
         self.state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._conn_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
@@ -374,37 +372,48 @@ class AndroidClipboardDaemon:
         self.request_shutdown("Daemon closing")
         zeroize_bytearray(self.key)
 
-    def get_peer_ip(self) -> str:
+    def get_peer(self) -> Tuple[str, int]:
         with self.state_lock:
-            return self.peer_ip
+            return self.peer_ip, self.peer_port
 
-    def update_known_peer(self, new_ip: str, source: str = "discovery") -> bool:
+    def update_known_peer(self, new_ip: str, new_port: Optional[int] = None, source: str = "discovery") -> bool:
         if not _is_valid_peer_ip(new_ip):
             return False
         normalized_ip = str(ipaddress.ip_address(new_ip.strip()))
         with self.state_lock:
             old_ip = self.peer_ip
-            if old_ip != normalized_ip:
-                print(f"[+] Dynamic Linux host discovered via {source}: {normalized_ip} (was {old_ip or 'unset'})")
+            old_port = self.peer_port
+            target_port = (
+                new_port
+                if isinstance(new_port, int) and 1 <= new_port <= 65535
+                else self.peer_port
+            )
+            if old_ip != normalized_ip or old_port != target_port:
+                print(
+                    f"[+] Peer updated via {source}: {normalized_ip}:{target_port} "
+                    f"(was {old_ip or 'unset'}:{old_port})"
+                )
                 self.peer_ip = normalized_ip
-            if self.fsm.current_state in (SyncEngineState.DISCOVERING, SyncEngineState.ERROR):
-                self.fsm.try_transition_to(SyncEngineState.READY, f"Discovered host {normalized_ip}")
+                self.peer_port = target_port
+            self._next_retry_at = 0.0
+            self._retry_backoff = MIN_RETRY_BACKOFF_SECS
+
+        if self.fsm.current_state in (SyncEngineState.DISCOVERING, SyncEngineState.ERROR):
+            self.fsm.try_transition_to(SyncEngineState.READY, f"Discovered peer {normalized_ip}")
         return True
 
-    def _is_self_discovery_payload(self, payload: bytes) -> bool:
+    def _parse_discovery_payload(self, payload: bytes) -> Optional[dict]:
         if len(payload) > MAX_DISCOVERY_PAYLOAD_BYTES:
-            return True
+            return None
         try:
             meta = json.loads(payload.decode("utf-8"))
         except Exception:
-            return True
+            return None
         if not isinstance(meta, dict):
-            return True
-        if meta.get("instance_id") == self.instance_id:
-            return True
-        if meta.get("role") == "android":
-            return True
-        return False
+            return None
+        if meta.get("instance_id") == self.instance_id or meta.get("node_id") == self.instance_id:
+            return None
+        return meta
 
     def run_discovery_listener(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -438,17 +447,17 @@ class AndroidClipboardDaemon:
                     continue
 
                 pkt_type, payload, err = unpack_packet(self.key, data, replay_cache=self.replay_cache)
-                if err or payload is None:
-                    continue  # Silently ignore untrusted, replayed, or expired packets
-
-                if pkt_type not in (PKT_DISCOVERY, PKT_DISCOVERY_ACK):
+                if err or payload is None or pkt_type not in (PKT_DISCOVERY, PKT_DISCOVERY_ACK):
                     continue
 
-                if self._is_self_discovery_payload(payload):
-                    continue  # Ignore own broadcast echo or same-role beacon
+                meta = self._parse_discovery_payload(payload)
+                if meta is None:
+                    continue
 
+                advertised_port = meta.get("port")
+                peer_port = advertised_port if isinstance(advertised_port, int) and 1 <= advertised_port <= 65535 else None
                 peer_addr = addr[0]
-                if not self.update_known_peer(peer_addr, source="UDP beacon"):
+                if not self.update_known_peer(peer_addr, new_port=peer_port, source="UDP beacon"):
                     continue
 
                 if pkt_type == PKT_DISCOVERY:
@@ -478,16 +487,15 @@ class AndroidClipboardDaemon:
         try:
             while self.is_active():
                 try:
-                    # Generate a fresh packet with current timestamp and new CSPRNG nonce each cycle
                     bcast_packet = pack_packet(self.key, PKT_DISCOVERY, beacon_payload)
                     sock.sendto(bcast_packet, ("255.255.255.255", self.discovery_port))
-                    peer_ip = self.get_peer_ip()
+                    peer_ip, _ = self.get_peer()
                     if peer_ip:
                         try:
                             if ipaddress.ip_address(peer_ip).version == 4:
                                 unicast_packet = pack_packet(self.key, PKT_DISCOVERY, beacon_payload)
                                 sock.sendto(unicast_packet, (peer_ip, self.discovery_port))
-                        except ValueError:
+                        except (ValueError, OSError):
                             pass
                 except Exception:
                     pass
@@ -534,7 +542,6 @@ class AndroidClipboardDaemon:
                     continue
 
                 if not self._conn_semaphore.acquire(blocking=False):
-                    print(f"[-] Dropping TCP connection from {addr[0]}: concurrency limit reached")
                     try:
                         conn.close()
                     except OSError:
@@ -618,16 +625,14 @@ class AndroidClipboardDaemon:
 
             dedup_digest = full_hash(decrypted)
             short_digest = sanitize_hash(decrypted)
-            with self.state_lock:
-                self.last_hash = dedup_digest
+            clip_type = "text" if unpacked_type == PKT_TEXT else "image"
+            print(f"[+] Received {clip_type} payload from {addr[0]} (length: {len(decrypted)}B, hash: {short_digest})")
 
-            applied = False
-            if unpacked_type == PKT_TEXT:
-                print(f"[+] Received text payload from {addr[0]} (length: {len(decrypted)}B, hash: {short_digest})")
-                applied = set_android_clipboard("text", decrypted)
-            elif unpacked_type == PKT_IMAGE:
-                print(f"[+] Received image payload from {addr[0]} (length: {len(decrypted)}B, hash: {short_digest})")
-                applied = set_android_clipboard("image", decrypted)
+            with self.state_lock:
+                applied = set_android_clipboard(clip_type, decrypted)
+                if applied:
+                    self.last_synced_hash = dedup_digest
+                    self._failed_hash = None
 
             if applied:
                 item_fsm.transition_to(ClipboardItemState.APPLIED, "Clipboard updated")
@@ -657,8 +662,8 @@ class AndroidClipboardDaemon:
             item_fsm.transition_to(ClipboardItemState.REJECTED, "Invalid or oversized payload")
             return False
 
-        peer = self.get_peer_ip()
-        if not _is_valid_peer_ip(peer):
+        peer_ip, peer_port = self.get_peer()
+        if not _is_valid_peer_ip(peer_ip):
             item_fsm.transition_to(ClipboardItemState.REJECTED, "No valid peer IP")
             return False
 
@@ -670,12 +675,12 @@ class AndroidClipboardDaemon:
             item_fsm.transition_to(ClipboardItemState.REJECTED, "Encryption failed")
             return False
 
-        addr_obj = ipaddress.ip_address(peer)
+        addr_obj = ipaddress.ip_address(peer_ip)
         family = socket.AF_INET6 if addr_obj.version == 6 else socket.AF_INET
         try:
             with socket.socket(family, socket.SOCK_STREAM) as s:
                 s.settimeout(5.0)
-                s.connect((peer, self.port))
+                s.connect((peer_ip, peer_port))
                 item_fsm.transition_to(ClipboardItemState.TRANSMITTED, "Sending encrypted frame")
                 s.sendall(packet)
             item_fsm.transition_to(ClipboardItemState.DELIVERED, "Transfer complete")
@@ -688,7 +693,7 @@ class AndroidClipboardDaemon:
         _init_type, init_data = get_android_clipboard()
         if init_data:
             with self.state_lock:
-                self.last_hash = full_hash(init_data)
+                self.last_synced_hash = full_hash(init_data)
             print(f"[+] Android monitor initialized with current clipboard (hash: {sanitize_hash(init_data)})")
 
         initial_target = SyncEngineState.DISCOVERING if self.enable_discovery else SyncEngineState.READY
@@ -701,41 +706,53 @@ class AndroidClipboardDaemon:
                 if clip_type and data:
                     current_full_hash = full_hash(data)
                     short_digest = sanitize_hash(data)
+                    now = time.monotonic()
+
                     should_send = False
                     with self.state_lock:
-                        if self.last_hash != current_full_hash:
-                            self.last_hash = current_full_hash
-                            should_send = True
+                        if self.last_synced_hash != current_full_hash:
+                            if self._failed_hash != current_full_hash or now >= self._next_retry_at:
+                                should_send = True
 
-                    if should_send:
-                        if self.fsm.try_transition_to(SyncEngineState.TRANSFERRING, "Android outbound sync"):
-                            peer = self.get_peer_ip()
+                    if should_send and self.fsm.try_transition_to(
+                        SyncEngineState.TRANSFERRING, "Android outbound sync"
+                    ):
+                        peer_ip, peer_port = self.get_peer()
+                        print(
+                            f"[*] Android change detected (hash: {short_digest}). "
+                            f"Encrypting and syncing to {peer_ip or 'unset'}:{peer_port}..."
+                        )
+                        success = self.send_to_peer(clip_type, data)
+                        if success:
+                            with self.state_lock:
+                                self.last_synced_hash = current_full_hash
+                                self._failed_hash = None
+                                self._retry_backoff = MIN_RETRY_BACKOFF_SECS
+                                self._next_retry_at = 0.0
+                            print(f"[+] Sync complete to {peer_ip}:{peer_port}.")
+                            self.fsm.try_transition_to(SyncEngineState.READY, "Sync finished")
+                        else:
+                            with self.state_lock:
+                                self._failed_hash = current_full_hash
+                                self._next_retry_at = time.monotonic() + self._retry_backoff
+                                self._retry_backoff = min(self._retry_backoff * 2.0, MAX_RETRY_BACKOFF_SECS)
                             print(
-                                f"[*] Android change detected (hash: {short_digest}). "
-                                f"Encrypting and syncing to {peer or 'unset'}..."
+                                f"[-] Peer {peer_ip or 'unset'}:{peer_port} unreachable "
+                                "(will retry automatically on reconnect)."
                             )
-                            success = self.send_to_peer(clip_type, data)
-                            if success:
-                                print(f"[+] Sync complete to {self.get_peer_ip()}.")
-                                self.fsm.try_transition_to(SyncEngineState.READY, "Sync finished")
-                            else:
-                                print(
-                                    f"[-] Linux host {peer or 'unset'} unreachable "
-                                    "(searching via discovery beacons)."
-                                )
-                                next_state = (
-                                    SyncEngineState.DISCOVERING
-                                    if self.enable_discovery
-                                    else SyncEngineState.READY
-                                )
-                                self.fsm.try_transition_to(next_state, "Host unreachable")
+                            next_state = (
+                                SyncEngineState.DISCOVERING
+                                if self.enable_discovery
+                                else SyncEngineState.READY
+                            )
+                            self.fsm.try_transition_to(next_state, "Peer unreachable")
             except Exception as e:
                 print(f"[-] Error in Android monitor loop: {e}")
 
             self._stop_event.wait(self.poll_interval)
 
     def start(self) -> None:
-        def shutdown_handler(signum, frame):
+        def shutdown_handler(signum, _frame):
             print("\n[*] Stopping Android Clipboard Daemon gracefully...")
             self.request_shutdown(f"Signal {signum}")
 

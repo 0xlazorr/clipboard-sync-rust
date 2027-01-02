@@ -699,12 +699,20 @@ impl Drop for ClipboardData {
 }
 
 struct ClipboardState {
-    last_hash: Option<String>,
+    last_synced_hash: Option<String>,
+    failed_hash: Option<String>,
+    next_retry_at: Option<Instant>,
+    retry_backoff_secs: u64,
 }
 
 impl ClipboardState {
     fn new() -> Self {
-        Self { last_hash: None }
+        Self {
+            last_synced_hash: None,
+            failed_hash: None,
+            next_retry_at: None,
+            retry_backoff_secs: 2,
+        }
     }
 
     /// Returns (full_sha256_hex_for_dedup, truncated_12_char_fingerprint_for_logs).
@@ -721,16 +729,42 @@ impl ClipboardState {
     }
 
     fn update_received(&mut self, full_hash: String) {
-        self.last_hash = Some(full_hash);
+        self.last_synced_hash = Some(full_hash);
+        self.failed_hash = None;
+        self.next_retry_at = None;
+        self.retry_backoff_secs = 2;
     }
 
-    fn check_and_update_sent(&mut self, full_hash: String) -> bool {
-        if self.last_hash.as_ref() == Some(&full_hash) {
-            false
-        } else {
-            self.last_hash = Some(full_hash);
-            true
+    fn should_attempt_send(&self, full_hash: &str) -> bool {
+        if self.last_synced_hash.as_deref() == Some(full_hash) {
+            return false;
         }
+        if self.failed_hash.as_deref() == Some(full_hash) {
+            if let Some(retry_at) = self.next_retry_at {
+                if Instant::now() < retry_at {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn mark_send_succeeded(&mut self, full_hash: String) {
+        self.last_synced_hash = Some(full_hash);
+        self.failed_hash = None;
+        self.next_retry_at = None;
+        self.retry_backoff_secs = 2;
+    }
+
+    fn mark_send_failed(&mut self, full_hash: String) {
+        self.failed_hash = Some(full_hash);
+        self.next_retry_at = Some(Instant::now() + Duration::from_secs(self.retry_backoff_secs));
+        self.retry_backoff_secs = self.retry_backoff_secs.saturating_mul(2).min(30);
+    }
+
+    fn reset_retry_backoff(&mut self) {
+        self.next_retry_at = None;
+        self.retry_backoff_secs = 2;
     }
 }
 
@@ -863,6 +897,7 @@ struct SharedContext {
     fsm: Arc<Mutex<SyncEngineFSM>>,
     clipboard_state: Arc<Mutex<ClipboardState>>,
     peer_ip: Arc<Mutex<Option<IpAddr>>>,
+    peer_port: Arc<Mutex<u16>>,
     replay_cache: Arc<Mutex<ReplayCache>>,
     active_conns: Arc<AtomicUsize>,
     port: u16,
@@ -911,10 +946,25 @@ impl SharedContext {
         *guard
     }
 
-    fn update_known_peer(&self, new_ip: IpAddr, source: &str) -> bool {
+    fn get_peer_endpoint(&self) -> Option<(IpAddr, u16)> {
+        let ip = self.get_peer_ip()?;
+        let port = *self.peer_port.lock().unwrap_or_else(|e| e.into_inner());
+        Some((ip, port))
+    }
+
+    fn update_known_peer(&self, new_ip: IpAddr, new_port: Option<u16>, source: &str) -> bool {
         if new_ip.is_unspecified() || new_ip.is_multicast() {
             return false;
         }
+        let target_port = {
+            let mut port_guard = self.peer_port.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = new_port {
+                if p > 0 {
+                    *port_guard = p;
+                }
+            }
+            *port_guard
+        };
         {
             let mut guard = self.peer_ip.lock().unwrap_or_else(|e| e.into_inner());
             if *guard != Some(new_ip) {
@@ -923,11 +973,15 @@ impl SharedContext {
                     None => "unset".to_string(),
                 };
                 println!(
-                    "[+] Dynamic peer discovered via {}: {} (was {})",
-                    source, new_ip, prev
+                    "[+] Dynamic peer discovered via {}: {}:{} (was {})",
+                    source, new_ip, target_port, prev
                 );
                 *guard = Some(new_ip);
             }
+        }
+        {
+            let mut clip_guard = self.clipboard_state.lock().unwrap_or_else(|e| e.into_inner());
+            clip_guard.reset_retry_backoff();
         }
         let state = self.current_state();
         if state == SyncEngineState::Discovering || state == SyncEngineState::Error {
@@ -1144,6 +1198,34 @@ fn write_command_with_timeout(cmd: &str, args: &[&str], input: &[u8], timeout: D
     success
 }
 
+fn command_exists(cmd: &str) -> bool {
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let full = dir.join(cmd);
+            if full.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_clipboard_tools(wayland: bool) {
+    if wayland {
+        if !command_exists("wl-paste") || !command_exists("wl-copy") {
+            eprintln!(
+                "[!] Warning: wl-clipboard (wl-paste/wl-copy) not found in PATH. \
+                 Install wl-clipboard for Wayland clipboard sync."
+            );
+        }
+    } else if !command_exists("xclip") && !command_exists("xsel") {
+        eprintln!(
+            "[!] Warning: neither xclip nor xsel found in PATH. \
+             Install xclip (text + PNG) or xsel (text) for X11 clipboard sync."
+        );
+    }
+}
+
 fn get_linux_clipboard(wayland: bool) -> Option<ClipboardData> {
     if wayland {
         if let Some(types_raw) = read_command_with_timeout_and_limit(
@@ -1225,40 +1307,56 @@ fn get_linux_clipboard(wayland: bool) -> Option<ClipboardData> {
                 }
             }
         }
+    } else if let Some(mut bytes) = read_command_with_timeout_and_limit(
+        "xsel",
+        &["--clipboard", "--output"],
+        SUBPROCESS_TIMEOUT,
+        MAX_PAYLOAD_SIZE,
+    ) {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        zeroize_bytes(&mut bytes);
+        if !text.is_empty() {
+            return Some(ClipboardData::Text(text));
+        }
     }
     None
 }
 
 fn set_linux_clipboard(wayland: bool, data: &ClipboardData) -> bool {
-    let (cmd, args, bytes): (&str, &[&str], &[u8]) = if wayland {
-        match data {
-            ClipboardData::Text(text) => (
-                "wl-copy",
-                &["-t", "text/plain;charset=utf-8"][..],
-                text.as_bytes(),
-            ),
-            ClipboardData::Image(bytes) => ("wl-copy", &["-t", "image/png"][..], bytes.as_slice()),
-        }
-    } else {
-        match data {
-            ClipboardData::Text(text) => (
-                "xclip",
-                &["-selection", "clipboard", "-t", "UTF8_STRING", "-i"][..],
-                text.as_bytes(),
-            ),
-            ClipboardData::Image(bytes) => (
-                "xclip",
-                &["-selection", "clipboard", "-t", "image/png", "-i"][..],
-                bytes.as_slice(),
-            ),
-        }
+    let bytes: &[u8] = match data {
+        ClipboardData::Text(text) => text.as_bytes(),
+        ClipboardData::Image(b) => b.as_slice(),
     };
-
     if bytes.is_empty() || bytes.len() > MAX_PAYLOAD_SIZE {
         return false;
     }
 
-    write_command_with_timeout(cmd, args, bytes, SUBPROCESS_TIMEOUT)
+    if wayland {
+        let args: &[&str] = match data {
+            ClipboardData::Text(_) => &["-t", "text/plain;charset=utf-8"],
+            ClipboardData::Image(_) => &["-t", "image/png"],
+        };
+        return write_command_with_timeout("wl-copy", args, bytes, SUBPROCESS_TIMEOUT);
+    }
+
+    let xclip_args: &[&str] = match data {
+        ClipboardData::Text(_) => &["-selection", "clipboard", "-t", "UTF8_STRING", "-i"],
+        ClipboardData::Image(_) => &["-selection", "clipboard", "-t", "image/png", "-i"],
+    };
+    if write_command_with_timeout("xclip", xclip_args, bytes, SUBPROCESS_TIMEOUT) {
+        return true;
+    }
+
+    if matches!(data, ClipboardData::Text(_)) {
+        return write_command_with_timeout(
+            "xsel",
+            &["--clipboard", "--input"],
+            bytes,
+            SUBPROCESS_TIMEOUT,
+        );
+    }
+
+    false
 }
 
 // =====================================================================
@@ -1444,19 +1542,23 @@ fn handle_tcp_client(
                 short_hash
             );
 
-            {
+            let applied = {
                 let mut guard = ctx.clipboard_state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.update_received(full_hash);
-            }
+                let ok = set_linux_clipboard(wayland, &data);
+                if ok {
+                    guard.update_received(full_hash);
+                }
+                ok
+            };
 
-            if set_linux_clipboard(wayland, &data) {
+            if applied {
                 let _ = item_fsm.transition_to(ClipboardItemState::Applied, "Local clipboard updated");
             } else {
                 let _ = item_fsm.transition_to(ClipboardItemState::Rejected, "Failed to update clipboard");
                 eprintln!("[-] Failed to apply incoming clipboard payload (hash: {}).", short_hash);
             }
 
-            ctx.update_known_peer(peer_addr.ip(), "authenticated TCP sync");
+            ctx.update_known_peer(peer_addr.ip(), None, "authenticated TCP sync");
         }
         Err(e) => {
             if item_fsm.current_state() != ClipboardItemState::Rejected {
@@ -1617,15 +1719,14 @@ fn run_discovery_listener(ctx: SharedContext) {
                     {
                         if let Ok(meta) = serde_json::from_slice::<DiscoveryPayload>(&payload) {
                             let is_self = meta.instance_id.as_deref()
-                                == Some(ctx.instance_id.as_str())
-                                || meta.role == "linux";
+                                == Some(ctx.instance_id.as_str());
                             let port_valid = meta.port.map_or(true, |p| p > 0);
                             let ack_valid = pkt_type != PKT_DISCOVERY_ACK
                                 || meta.status.as_deref().map_or(true, |s| s == "ack");
                             if !is_self
                                 && port_valid
                                 && ack_valid
-                                && ctx.update_known_peer(src_addr.ip(), "UDP beacon")
+                                && ctx.update_known_peer(src_addr.ip(), meta.port, "UDP beacon")
                             {
                                 if pkt_type == PKT_DISCOVERY {
                                     let ack = DiscoveryPayload {
@@ -1736,6 +1837,7 @@ fn main() {
         "[+] Session Display Server Type: {}",
         if wayland { "WAYLAND" } else { "X11" }
     );
+    check_clipboard_tools(wayland);
 
     let master_key = Arc::new(derive_master_key(config.secret_key.trim()));
     // Zeroize plaintext secret immediately after key derivation
@@ -1763,6 +1865,7 @@ fn main() {
         fsm: Arc::new(Mutex::new(SyncEngineFSM::new())),
         clipboard_state: Arc::new(Mutex::new(ClipboardState::new())),
         peer_ip: Arc::new(Mutex::new(initial_peer_ip)),
+        peer_port: Arc::new(Mutex::new(config.port)),
         replay_cache: Arc::new(Mutex::new(ReplayCache::new(
             REPLAY_WINDOW_SECS,
             MAX_REPLAY_CACHE_ENTRIES,
@@ -1842,26 +1945,40 @@ fn main() {
         if let Some(data) = get_linux_clipboard(wayland) {
             let (full_hash, short_hash) = ClipboardState::calculate_hashes(&data);
             let should_send = {
-                let mut guard = ctx.clipboard_state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.check_and_update_sent(full_hash)
+                let guard = ctx.clipboard_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.should_attempt_send(&full_hash)
             };
 
             if should_send {
-                if let Some(peer_ip) = ctx.get_peer_ip() {
+                if let Some((peer_ip, peer_port)) = ctx.get_peer_endpoint() {
                     if ctx.transition_engine(SyncEngineState::Transferring, "Outbound sync") {
                         println!(
                             "[*] Local change detected (hash: {}). Encrypting and syncing to {}:{}...",
-                            short_hash, peer_ip, ctx.port
+                            short_hash, peer_ip, peer_port
                         );
-                        match send_to_peer(peer_ip, ctx.port, &ctx.key, &data) {
+                        match send_to_peer(peer_ip, peer_port, &ctx.key, &data) {
                             Ok(()) => {
+                                {
+                                    let mut guard = ctx
+                                        .clipboard_state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard.mark_send_succeeded(full_hash);
+                                }
                                 println!("[+] Sync complete.");
                                 ctx.transition_engine(SyncEngineState::Ready, "Sync finished");
                             }
                             Err(e) => {
+                                {
+                                    let mut guard = ctx
+                                        .clipboard_state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard.mark_send_failed(full_hash);
+                                }
                                 eprintln!(
-                                    "[-] Peer {}:{} unreachable ({}).",
-                                    peer_ip, ctx.port, e
+                                    "[-] Peer {}:{} unreachable ({}). Will retry on reconnect.",
+                                    peer_ip, peer_port, e
                                 );
                                 let next = if ctx.enable_discovery {
                                     SyncEngineState::Discovering
@@ -1873,6 +1990,13 @@ fn main() {
                         }
                     }
                 } else {
+                    {
+                        let mut guard = ctx
+                            .clipboard_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.mark_send_failed(full_hash);
+                    }
                     eprintln!(
                         "[-] Local change detected (hash: {}), waiting for peer discovery.",
                         short_hash
@@ -2010,6 +2134,22 @@ mod tests {
         assert!(parse_valid_peer_ip("::").is_none());
         assert!(parse_valid_peer_ip("224.0.0.1").is_none());
         assert!(parse_valid_peer_ip("not-an-ip").is_none());
+    }
+
+    #[test]
+    fn test_clipboard_state_retry_and_recovery() {
+        let mut st = ClipboardState::new();
+        let h = "abc123".to_string();
+        assert!(st.should_attempt_send(&h));
+        st.mark_send_failed(h.clone());
+        // Suppressed during backoff window
+        assert!(!st.should_attempt_send(&h));
+        // Peer discovered -> backoff cleared -> retries immediately
+        st.reset_retry_backoff();
+        assert!(st.should_attempt_send(&h));
+        // Once delivered, no further duplicate sends
+        st.mark_send_succeeded(h.clone());
+        assert!(!st.should_attempt_send(&h));
     }
 
     #[test]
